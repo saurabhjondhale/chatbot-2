@@ -1,56 +1,94 @@
+import os
+import faiss
+import pickle
 import streamlit as st
-from openai import OpenAI
+from sentence_transformers import SentenceTransformer
+from sklearn.preprocessing import normalize
 
-# Show title and description.
-st.title("💬 Chatbot")
-st.write(
-    "This is a simple chatbot that uses OpenAI's GPT-3.5 model to generate responses. "
-    "To use this app, you need to provide an OpenAI API key, which you can get [here](https://platform.openai.com/account/api-keys). "
-    "You can also learn how to build this app step by step by [following our tutorial](https://docs.streamlit.io/develop/tutorials/llms/build-conversational-apps)."
-)
+# ----------------------
+# SETTINGS
+# ----------------------
+DATA_FOLDER = ""  # Folder containing your OCR .txt files
+DB_PATH = "ocr_faiss.index"
+META_PATH = "ocr_metadata.pkl"
+CHUNK_SIZE = 500  # characters per chunk
 
-# Ask user for their OpenAI API key via `st.text_input`.
-# Alternatively, you can store the API key in `./.streamlit/secrets.toml` and access it
-# via `st.secrets`, see https://docs.streamlit.io/develop/concepts/connections/secrets-management
-openai_api_key = st.text_input("OpenAI API Key", type="password")
-if not openai_api_key:
-    st.info("Please add your OpenAI API key to continue.", icon="🗝️")
-else:
+# ----------------------
+# LOAD EMBEDDING MODEL
+# ----------------------
+@st.cache_resource
+def load_model():
+    return SentenceTransformer("all-MiniLM-L6-v2")
 
-    # Create an OpenAI client.
-    client = OpenAI(api_key=openai_api_key)
+embed_model = load_model()
 
-    # Create a session state variable to store the chat messages. This ensures that the
-    # messages persist across reruns.
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
+# ----------------------
+# HELPER FUNCTIONS
+# ----------------------
+def chunk_text(text, chunk_size=500):
+    return [text[i:i+chunk_size] for i in range(0, len(text), chunk_size)]
 
-    # Display the existing chat messages via `st.chat_message`.
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+def build_vector_db():
+    texts = []
+    metadata = []
 
-    # Create a chat input field to allow the user to enter a message. This will display
-    # automatically at the bottom of the page.
-    if prompt := st.chat_input("What is up?"):
+    for filename in os.listdir(DATA_FOLDER):
+        if filename.endswith(".txt"):
+            file_path = os.path.join(DATA_FOLDER, filename)
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                file_text = f.read()
 
-        # Store and display the current prompt.
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
+            chunks = chunk_text(file_text, CHUNK_SIZE)
+            for idx, chunk in enumerate(chunks):
+                texts.append(chunk)
+                metadata.append({"file": filename, "chunk_id": idx})
 
-        # Generate a response using the OpenAI API.
-        stream = client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[
-                {"role": m["role"], "content": m["content"]}
-                for m in st.session_state.messages
-            ],
-            stream=True,
-        )
+    embeddings = embed_model.encode(texts, convert_to_numpy=True, show_progress_bar=True)
+    embeddings = normalize(embeddings)
 
-        # Stream the response to the chat using `st.write_stream`, then store it in 
-        # session state.
-        with st.chat_message("assistant"):
-            response = st.write_stream(stream)
-        st.session_state.messages.append({"role": "assistant", "content": response})
+    index = faiss.IndexFlatIP(embeddings.shape[1])
+    index.add(embeddings)
+
+    faiss.write_index(index, DB_PATH)
+    with open(META_PATH, "wb") as f:
+        pickle.dump(metadata, f)
+
+def load_vector_db():
+    index = faiss.read_index(DB_PATH)
+    with open(META_PATH, "rb") as f:
+        metadata = pickle.load(f)
+    return index, metadata
+
+def search(query, top_k=5):
+    q_emb = embed_model.encode([query], convert_to_numpy=True)
+    q_emb = normalize(q_emb)
+    scores, idxs = index.search(q_emb, top_k)
+    results = []
+    for score, idx in zip(scores[0], idxs[0]):
+        results.append((metadata[idx], score))
+    return results
+
+# ----------------------
+# STREAMLIT UI
+# ----------------------
+st.title("📜 OCR Text Chatbot")
+st.write("Search your OCR-extracted documents easily.")
+
+# Build index if not exists
+if not os.path.exists(DB_PATH):
+    st.info("No FAISS index found. Building one now...")
+    build_vector_db()
+    st.success("Index built successfully!")
+
+index, metadata = load_vector_db()
+
+query = st.text_input("Enter your search query:")
+
+if query:
+    results = search(query, top_k=5)
+    for meta, score in results:
+        file_path = os.path.join(DATA_FOLDER, meta["file"])
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            chunks = chunk_text(f.read(), CHUNK_SIZE)
+        st.subheader(f"{meta['file']} [Chunk {meta['chunk_id']}] — Score: {score:.4f}")
+        st.write(chunks[meta["chunk_id"]])
